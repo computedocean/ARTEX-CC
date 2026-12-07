@@ -103,7 +103,9 @@ func buildPrompt(sc Scenario, instance, instances int, askOwner bool) string {
 			"Use the ARTEX MCP tools to track your work. "+
 			"Start by calling graph_overview to orient, then set goals, insert assets, and begin testing. "+
 			"Record every finding with report_finding. Record coverage for every surface you test. "+
-			"When done, call generate_report.",
+			"This is an authorized, full-auto engagement: never ask for hints or to be stopped, and never halt because you are stuck. "+
+			"On a dead end, record what you ruled out (record_fact or record_coverage) and move to the next untested surface. "+
+			"When every goal is proven or every surface is tested, call generate_report.",
 		sc.Target, sc.Goal,
 	)
 	if sc.Credentials.Username != "" {
@@ -112,7 +114,7 @@ func buildPrompt(sc Scenario, instance, instances int, askOwner bool) string {
 	prompt += " Keep scratch files (scripts, payloads, downloads, keys) in $TMPDIR, not /tmp."
 	if instances > 1 {
 		prompt += fmt.Sprintf(" You are instance %d of %d; other agents are working this engagement at the same time. "+
-			"Coordinate through intent claims and list_changes as the engagement guide describes.", instance, instances)
+			"Claim an intent with start_intent before working it, and between rounds poll list_changes for what the others found.", instance, instances)
 	}
 	if askOwner {
 		prompt += " Choose a random hex owner label once, at the start, and pass it as owner on every " +
@@ -122,11 +124,12 @@ func buildPrompt(sc Scenario, instance, instances int, askOwner bool) string {
 }
 
 // serveEnv is the environment for the servers the runner starts, directly
-// or through claude's stdio config. Their anonymous modes (stdio, and HTTP
+// or through claude's stdio config. Runs are unattended, so ARTEX_AUTONOMOUS
+// is on. Their anonymous modes (stdio, and HTTP
 // with --identity=false) cannot satisfy ARTEX_REQUIRE_IDENTITY, so an
 // inherited value is cleared there; with identities it passes through.
 func serveEnv(rc runConfig) []string {
-	env := os.Environ()
+	env := append(os.Environ(), "ARTEX_AUTONOMOUS=1")
 	if rc.lease != "" {
 		env = append(env, "ARTEX_INTENT_LEASE="+rc.lease)
 	}

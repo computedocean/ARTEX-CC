@@ -39,6 +39,19 @@ func TestServeEnvRequireIdentity(t *testing.T) {
 	}
 }
 
+func TestServeEnvAutonomous(t *testing.T) {
+	t.Setenv("ARTEX_AUTONOMOUS", "0")
+	v := "unset"
+	for _, kv := range serveEnv(runConfig{transport: "stdio"}) {
+		if s, ok := strings.CutPrefix(kv, "ARTEX_AUTONOMOUS="); ok {
+			v = s
+		}
+	}
+	if v != "1" {
+		t.Fatalf("ARTEX_AUTONOMOUS = %q, want 1", v)
+	}
+}
+
 func TestParseKillAfter(t *testing.T) {
 	k, err := parseKillAfter("2:3m", 3)
 	if err != nil || k.Instance != 2 || k.After != 3*time.Minute {
@@ -62,6 +75,9 @@ func TestBuildPrompt(t *testing.T) {
 	}
 	if !strings.HasSuffix(single, " Keep scratch files (scripts, payloads, downloads, keys) in $TMPDIR, not /tmp.") {
 		t.Fatalf("single prompt lacks the scratch line: %s", single)
+	}
+	if !strings.Contains(single, "never ask for hints or to be stopped") || strings.Contains(single, "approval") {
+		t.Fatalf("single prompt lacks the full-auto line: %s", single)
 	}
 	multi := buildPrompt(sc, 2, 3, false)
 	if !strings.HasPrefix(multi, single) || !strings.Contains(multi, "You are instance 2 of 3;") {
