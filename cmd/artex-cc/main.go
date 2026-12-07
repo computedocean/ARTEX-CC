@@ -823,6 +823,11 @@ func cmdServe(args []string) {
 			os.Exit(1)
 		}
 	}
+	if os.Geteuid() == 0 && (execCfg.Drop || chatShell) {
+		if err := tools.PrepareExecConfigDir(tools.ExecConfigDir); err != nil {
+			slog.Warn("executors' curl and wget will read rc files from the workspace", "path", tools.ExecConfigDir, "err", err)
+		}
+	}
 	proxyListen := ""
 	if t != nil {
 		proxyListen = t.Addr()
