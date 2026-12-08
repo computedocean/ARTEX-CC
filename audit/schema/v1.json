@@ -31,6 +31,7 @@
       "enum": [
         "artex.http",
         "artex.tunnel",
+        "artex.tcp",
         "artex.tool_call",
         "artex.hook",
         "artex.model_request",
@@ -96,6 +97,11 @@
     "artex.tunnel.bytes_sent": { "type": "integer", "minimum": 0 },
     "artex.tunnel.bytes_received": { "type": "integer", "minimum": 0 },
 
+    "artex.tcp.stream_id": { "type": "string" },
+    "artex.tcp.bytes_sent": { "type": "integer", "minimum": 0 },
+    "artex.tcp.bytes_received": { "type": "integer", "minimum": 0 },
+    "artex.tcp.truncated": { "const": true },
+
     "gen_ai.operation.name": { "enum": ["execute_tool", "chat"] },
     "gen_ai.tool.name": { "type": "string" },
     "gen_ai.tool.call.id": { "type": "string" },
@@ -149,6 +155,7 @@
     "artex.traffic.host": { "type": "string" },
     "artex.traffic.deleted": { "type": "integer", "minimum": 0 },
     "artex.traffic.kept": { "type": "integer", "minimum": 0 },
+    "artex.traffic.deleted_tcp_streams": { "type": "integer", "minimum": 1 },
 
     "artex.heartbeat.interval_s": { "type": "integer", "minimum": 0 },
     "artex.heartbeat.uptime_s": { "type": "integer", "minimum": 0 },
@@ -181,6 +188,10 @@
     {
       "if": { "properties": { "event_name": { "enum": ["artex.http", "artex.tunnel"] } } },
       "then": { "properties": { "artex.stream": { "const": "target" } } }
+    },
+    {
+      "if": { "properties": { "event_name": { "const": "artex.tcp" } } },
+      "then": { "properties": { "artex.stream": { "enum": ["target", "anthropic"] } } }
     },
     {
       "if": { "properties": { "event_name": { "enum": ["artex.tool_call", "artex.hook"] } } },
@@ -221,6 +232,10 @@
     {
       "if": { "$ref": "#/$defs/untruncated", "properties": { "event_name": { "const": "artex.tunnel" } } },
       "then": { "required": ["server.address", "artex.tunnel.reason"] }
+    },
+    {
+      "if": { "$ref": "#/$defs/untruncated", "properties": { "event_name": { "const": "artex.tcp" } } },
+      "then": { "required": ["server.address", "server.port"] }
     },
     {
       "if": { "$ref": "#/$defs/untruncated", "properties": { "event_name": { "const": "artex.tool_call" } } },

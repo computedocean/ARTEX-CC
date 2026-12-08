@@ -149,10 +149,10 @@ CREATE TABLE IF NOT EXISTS exchange_rewrites (
   PRIMARY KEY (exchange_id, seq)
 );
 
--- Raw TCP streams relayed through the opt-in SOCKS5 CONNECT listener (P4.1a).
--- Stored separately from HTTP exchanges: a raw TCP stream never creates a row
--- in exchanges. Oversized directional payloads spill to _blobs/sha256 and
--- register their hashes in blob_refs under the stream's tcp-* id.
+-- Raw TCP streams relayed through the SOCKS5 listener. A raw TCP stream never
+-- creates a row in exchanges. Oversized directional payloads spill to
+-- _blobs/sha256 and register their hashes in blob_refs under the stream's
+-- tcp-* id. ensureAttributionColumns adds identity, tag_valid and client_addr.
 CREATE TABLE IF NOT EXISTS raw_tcp_streams (
   id          TEXT PRIMARY KEY,
   protocol    TEXT NOT NULL DEFAULT 'tcp',
@@ -171,28 +171,6 @@ CREATE TABLE IF NOT EXISTS raw_tcp_streams (
 );
 CREATE INDEX IF NOT EXISTS idx_raw_tcp_host    ON raw_tcp_streams(host);
 CREATE INDEX IF NOT EXISTS idx_raw_tcp_started ON raw_tcp_streams(started_at DESC, id DESC);
-
--- Raw UDP datagrams relayed through opt-in SOCKS5 UDP ASSOCIATE (P4.1c).
--- Stored separately from HTTP exchanges: a UDP datagram never creates a row
--- in exchanges. No fragmentation reassembly is performed: each forwarded
--- datagram is recorded individually as it arrives. Oversized payloads spill
--- atomically to _blobs/sha256 and register their hashes in blob_refs under
--- the datagram's udp-* id.
-CREATE TABLE IF NOT EXISTS raw_udp_datagrams (
-  id             TEXT PRIMARY KEY,
-  association_id TEXT NOT NULL,
-  protocol       TEXT NOT NULL DEFAULT 'udp',
-  host           TEXT NOT NULL,
-  port           INTEGER NOT NULL,
-  direction      TEXT NOT NULL,              -- 'c2s' | 's2c'
-  ts             INTEGER NOT NULL,           -- unix milliseconds
-  size           INTEGER NOT NULL DEFAULT 0, -- datagram payload bytes
-  preview        BLOB,
-  blob           TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_raw_udp_assoc ON raw_udp_datagrams(association_id, ts);
-CREATE INDEX IF NOT EXISTS idx_raw_udp_host  ON raw_udp_datagrams(host);
-CREATE INDEX IF NOT EXISTS idx_raw_udp_ts    ON raw_udp_datagrams(ts DESC, id DESC);
 `
 
 // ftsSchema is applied separately from indexSchema: a driver build without FTS5
@@ -304,11 +282,6 @@ type Traffic struct {
 	// pinned is the address each passthrough host:port is dialed to, chosen
 	// by reachable and kept for passthroughTTL.
 	pinned sync.Map // host:port(string) -> pinnedAddr
-	// upstream is the global egress proxy every captured request is forwarded
-	// through (nil = dial targets directly). Both the intercepted and the
-	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
-	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
-	upstream atomic.Pointer[url.URL]
 	// proxyAuth holds the credentials clients other than loopback must send in
 	// Proxy-Authorization. Nil refuses every non-loopback client.
 	proxyAuth atomic.Pointer[url.Userinfo]
@@ -352,10 +325,6 @@ type Traffic struct {
 	// socks holds the opt-in SOCKS5 CONNECT listener when started via StartSOCKS5.
 	socksMu sync.Mutex
 	socks   *socks5Server
-	// transparent holds the opt-in Linux transparent TCP listener when started
-	// via StartTransparentTCP (P4.1b).
-	transparentMu sync.Mutex
-	transparent   *transparentServer
 }
 
 // ListenAddr is the address the proxy binds for addr: a bare :port binds
@@ -455,15 +424,11 @@ func Open(dir, addr string) (*Traffic, error) {
 		db.Close()
 		return nil, fmt.Errorf("restrict the MITM CA key: %w", err)
 	}
-	// Upstream selection. By default (no global egress proxy set) targets are
-	// dialed DIRECTLY: go-mitmproxy's own default upstream uses
+	// Targets are dialed directly: go-mitmproxy's default upstream uses
 	// http.ProxyFromEnvironment, so an HTTP_PROXY/HTTPS_PROXY in the environment
 	// (a VPN/system proxy) would make it forward target requests through that
-	// external proxy — which can't reach the target → 502. Returning nil forces
-	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
-	// every captured request — intercepted AND transparently tunneled — is
-	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// external proxy, which can't reach the target, and answer 502.
+	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return nil, nil })
 	p.SetAuthProxy(t.authorizeClient)
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
@@ -541,6 +506,9 @@ func (t *Traffic) initIndex() error {
 	if err := ensureExchangeAttributionColumns(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureAttributionColumns(ctx, conn, "raw_tcp_streams"); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
 		slog.Warn("full-text index unavailable; body search will be disabled", "err", err)
 		return nil
@@ -562,14 +530,26 @@ func (t *Traffic) SetTamperHooks(hs *HookSet) {
 }
 
 // OnExchange sets the function called with the host of each recorded
-// exchange and the label of its proxy tag when the tag is valid, or clears
-// it when fn is nil. fn must return quickly.
+// exchange and SOCKS5 stream and the label of its proxy tag when the tag is
+// valid, or clears it when fn is nil. fn must return quickly.
 func (t *Traffic) OnExchange(fn func(host, identity string)) {
 	if fn == nil {
 		t.onExchange.Store(nil)
 		return
 	}
 	t.onExchange.Store(&fn)
+}
+
+func (t *Traffic) touchHost(host string, a Attribution) {
+	fn := t.onExchange.Load()
+	if fn == nil {
+		return
+	}
+	identity := ""
+	if a.TagValid != nil && *a.TagValid {
+		identity = a.Identity
+	}
+	(*fn)(host, identity)
 }
 
 // TamperHooks returns the currently active HookSet, or nil when disabled.
@@ -675,7 +655,7 @@ func (t *Traffic) admitConnect(w http.ResponseWriter, req *http.Request) (bool, 
 		http.Error(w, msg, http.StatusForbidden)
 		return false, errors.New(msg)
 	}
-	if len(addrs) > 0 && net.ParseIP(host) == nil && t.upstream.Load() == nil && t.tunneling(host) {
+	if len(addrs) > 0 && net.ParseIP(host) == nil && t.tunneling(host) {
 		req.URL.Host = net.JoinHostPort(t.pinAddr(req.Context(), req.Host, addrs, port).String(), portStr)
 	}
 	return true, nil
@@ -689,7 +669,7 @@ func (t *Traffic) passThrough(req *http.Request) bool {
 	if !t.tunneling(hostOnly(req.Host)) {
 		return false
 	}
-	return t.refusals.Load() == nil || t.upstream.Load() != nil || net.ParseIP(req.URL.Hostname()) != nil
+	return t.refusals.Load() == nil || net.ParseIP(req.URL.Hostname()) != nil
 }
 
 // reachableTimeout bounds each connection attempt reachable makes, and
@@ -754,22 +734,30 @@ func reachable(ctx context.Context, addrs []netip.Addr, port int) netip.Addr {
 // Proxy-Authorization or a tag carrying it; with tags required, every client
 // also needs a valid tag.
 func (t *Traffic) authenticate(req *http.Request) (bool, error) {
-	tag := t.readTag(req.Header)
-	if !loopbackRemote(req.RemoteAddr) {
+	user, pass, _ := proxyBasic(req.Header)
+	if err := t.admit(loopbackRemote(req.RemoteAddr), user, pass, t.readTag(req.Header)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// admit is why a client of either listener that sent the credentials user
+// and pass, read as tag, is refused, or nil when it is admitted.
+func (t *Traffic) admit(loopback bool, user, pass string, tag tagCheck) error {
+	if !loopback {
 		want := t.proxyAuth.Load()
 		if want == nil {
-			return false, errors.New("proxy credentials are not configured for non-loopback clients")
+			return errors.New("proxy credentials are not configured for non-loopback clients")
 		}
-		pass, _ := want.Password()
-		user, got, _ := proxyBasic(req.Header)
-		if !t.isProxyCredential(user, got) && (!tag.sent || pass == "" || subtle.ConstantTimeCompare([]byte(tag.secret), []byte(pass)) != 1) {
-			return false, errors.New("missing or wrong proxy credentials")
+		wantPass, _ := want.Password()
+		if !t.isProxyCredential(user, pass) && (!tag.sent || wantPass == "" || subtle.ConstantTimeCompare([]byte(tag.secret), []byte(wantPass)) != 1) {
+			return errors.New("missing or wrong proxy credentials")
 		}
 	}
 	if t.requireTag.Load() && !tag.valid {
-		return false, errors.New("missing or invalid proxy attribution tag")
+		return errors.New("missing or invalid proxy attribution tag")
 	}
-	return true, nil
+	return nil
 }
 
 func loopbackRemote(remote string) bool {
@@ -788,24 +776,6 @@ func (t *Traffic) isProxyCredential(user, pass string) bool {
 	return subtle.ConstantTimeCompare([]byte(user+":"+pass), []byte(want.Username()+":"+wantPass)) == 1
 }
 
-// SetUpstreamProxy points every captured request at a global egress proxy
-// (http/https/socks5, optional user:pass in the URL). An empty raw string clears
-// it, restoring direct dialing. The change is atomic and takes effect on the next
-// connection — no restart, no proxy rebuild. go-mitmproxy dials all three schemes
-// itself, so socks5 works uniformly here regardless of the target tool.
-func (t *Traffic) SetUpstreamProxy(raw string) error {
-	if strings.TrimSpace(raw) == "" {
-		t.upstream.Store(nil)
-		return nil
-	}
-	u, err := validateProxyURL(raw)
-	if err != nil {
-		return err
-	}
-	t.upstream.Store(u)
-	return nil
-}
-
 // SetRewriteRules publishes a compiled snapshot of the rewrite rules. The swap
 // is atomic; nil clears the rules. A flow already rewritten keeps the snapshot
 // its request saw for its response as well.
@@ -813,27 +783,6 @@ func (t *Traffic) SetRewriteRules(s *rewrite.Set) { t.rewriteRules.Store(s) }
 
 // RewriteRules returns the snapshot last published, nil when there is none.
 func (t *Traffic) RewriteRules() *rewrite.Set { return t.rewriteRules.Load() }
-
-// validateProxyURL parses and checks a proxy URL (http/https/socks5, optional
-// user:pass), returning the parsed URL.
-func validateProxyURL(raw string) (*url.URL, error) {
-	raw = strings.TrimSpace(raw)
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("parse proxy address %q: %w", raw, err)
-	}
-	switch u.Scheme {
-	case "http", "https", "socks5":
-	case "":
-		return nil, fmt.Errorf("proxy %q is missing a scheme (use http://, https://, or socks5://)", raw)
-	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q (use http, https, or socks5)", u.Scheme)
-	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("proxy %q is missing a host", raw)
-	}
-	return u, nil
-}
 
 // CACertPath returns the PEM CA cert clients must trust to verify HTTPS through
 // the MITM proxy (go-mitmproxy writes it here on first start).
@@ -863,13 +812,6 @@ func (t *Traffic) Close() error {
 	t.socksMu.Unlock()
 	if srv != nil {
 		_ = srv.Close()
-	}
-	t.transparentMu.Lock()
-	tsrv := t.transparent
-	t.transparent = nil
-	t.transparentMu.Unlock()
-	if tsrv != nil {
-		_ = tsrv.Close()
 	}
 	if t.ln != nil {
 		_ = t.ln.Close()
@@ -1153,12 +1095,8 @@ VALUES(?,?,?,?,?,?,?)`,
 		return "", nil
 	}
 	slog.Debug("exchange recorded", "host", host, "method", method, "url", redactedURL(rq.url))
-	if fn := t.onExchange.Load(); fn != nil && host != "" {
-		identity := ""
-		if rq.attr.TagValid != nil && *rq.attr.TagValid {
-			identity = rq.attr.Identity
-		}
-		(*fn)(host, identity)
+	if host != "" {
+		t.touchHost(host, rq.attr)
 	}
 	return id, job
 }
@@ -1859,17 +1797,18 @@ func (t *Traffic) Count() (int, error) {
 // blobs are shared across hosts and so are garbage-collected afterwards rather
 // than deleted by host. Returns rows deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
-	n, _, err := t.DeleteHostExcept(host, nil)
+	n, _, _, err := t.DeleteHostExcept(host, nil)
 	return n, err
 }
 
 // DeleteHostExcept is DeleteHost that leaves the exchanges in keep in place,
 // along with the on-disk tree of any host where a kept exchange is itself a
-// legacy one. kept counts the matching exchanges it left.
+// legacy one. kept counts the matching exchanges it left, and streams the
+// raw TCP streams it deleted.
 //
 // keep is read before the delete, and binding a finding doesn't take wmu, so a
 // bind that lands in between can still point at an exchange this removes.
-func (t *Traffic) DeleteHostExcept(host string, keep []string) (deleted, kept int64, err error) {
+func (t *Traffic) DeleteHostExcept(host string, keep []string) (deleted, kept, streams int64, err error) {
 	where, args := `host LIKE ?`, []any{"%" + host + "%"}
 	treeWhere, treeArgs := where, args
 	if len(keep) > 0 {
@@ -1877,7 +1816,7 @@ func (t *Traffic) DeleteHostExcept(host string, keep []string) (deleted, kept in
 		// doesn't run into SQLite's variable limit.
 		raw, err := json.Marshal(keep)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		ids := string(raw)
 		where += ` AND id NOT IN (SELECT value FROM json_each(?))`
@@ -1890,11 +1829,11 @@ func (t *Traffic) DeleteHostExcept(host string, keep []string) (deleted, kept in
 	if len(keep) > 0 {
 		var matched int64
 		if err := t.db.QueryRow(`SELECT count(*) FROM exchanges WHERE host LIKE ?`, args[0]).Scan(&matched); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		var unkept int64
 		if err := t.db.QueryRow(`SELECT count(*) FROM exchanges WHERE `+where, args...).Scan(&unkept); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		kept = matched - unkept
 	}
@@ -1902,35 +1841,39 @@ func (t *Traffic) DeleteHostExcept(host string, keep []string) (deleted, kept in
 	// only record of which host directories the filter actually hit.
 	legacy, err := t.hostTrees(treeWhere, treeArgs...)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	tx, err := t.db.Begin()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 	n, err := t.deleteWhere(tx, where, args...)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
+	}
+	streams, err = deleteRawTCPWhere(tx, `host LIKE ?`, args[0])
+	if err != nil {
+		return 0, 0, 0, err
 	}
 	// Staged before the commit so a filesystem failure can still abort the whole
 	// deletion, and before gcBlobs so reference collection sees the correct live
 	// set — a staged tree is invisible to it.
 	stageDir, moves, err := t.stageTrees(legacy)
 	if err != nil {
-		return 0, 0, errors.Join(err, restoreTrees(stageDir, moves))
+		return 0, 0, 0, errors.Join(err, restoreTrees(stageDir, moves))
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
+		return 0, 0, 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
 	}
 	t.reapStage(stageDir)
-	if n > 0 {
+	if n > 0 || streams > 0 {
 		t.reclaim()
 		if err := t.gcBlobs(); err != nil {
-			return n, kept, err
+			return n, kept, streams, err
 		}
 	}
-	return n, kept, nil
+	return n, kept, streams, nil
 }
 
 // DeleteAll removes every recorded exchange — the page's clear-everything
@@ -1961,6 +1904,9 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 	if deleted, err = t.deleteWhere(tx, `1=1`); err != nil {
+		return 0, 0, err
+	}
+	if _, err := deleteRawTCPWhere(tx, `1=1`); err != nil {
 		return 0, 0, err
 	}
 	// deleteWhere misses pending text whose exchange was replaced under a reused id.
@@ -2351,6 +2297,9 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 		if err != nil {
 			return fail(err)
 		}
+		if _, err := deleteRawTCPWhere(tx, `host=?`, h); err != nil {
+			return fail(err)
+		}
 		stage.deleted += n
 	}
 
@@ -2486,6 +2435,9 @@ func (t *Traffic) deleteArchivedHosts(hosts []string) error {
 	defer tx.Rollback() //nolint:errcheck
 	for _, host := range hosts {
 		if _, err := t.deleteWhere(tx, `host=?`, host); err != nil {
+			return err
+		}
+		if _, err := deleteRawTCPWhere(tx, `host=?`, host); err != nil {
 			return err
 		}
 	}
