@@ -510,3 +510,95 @@ func TestScopeBreadthLabRanges(t *testing.T) {
 		t.Errorf("stored IP root_domain rule = %+v, want it kept", r)
 	}
 }
+
+func TestScopeCheck(t *testing.T) {
+	t.Parallel()
+	if c := (&Scope{}).Check("anything.example"); !c.InScope || c.Rule != "" {
+		t.Errorf("empty scope = %+v, want in scope by the permissive default", c)
+	}
+	sc := &Scope{}
+	for _, r := range []*scopeCheckRule{
+		parseScopeCheckRule("root_domain", "example.com", ""),
+		parseScopeCheckRule("subdomain", "*.lab.test", ""),
+		parseScopeCheckRule("cidr", "", "10.1.0.0/16"),
+		parseScopeCheckRule("ip", "", "2001:db8::5/128"),
+		parseScopeCheckRule("cidr", "", "0.0.0.0/0"),
+	} {
+		sc.rules = append(sc.rules, *r)
+	}
+	for _, tc := range []struct {
+		host string
+		in   bool
+		rule string
+	}{
+		{"example.com", true, "example.com"},
+		{"API.Example.com.", true, "example.com"},
+		{"a.lab.test", true, "*.lab.test"},
+		{"lab.test", false, ""},
+		{"10.1.2.3", true, "10.1.0.0/16"},
+		{"2001:db8::5", true, "2001:db8::5/128"},
+		{"8.8.8.8", false, ""},
+		{"example.com.evil.test", false, ""},
+		{"", false, ""},
+	} {
+		if c := sc.Check(tc.host); c.InScope != tc.in || c.Rule != tc.rule {
+			t.Errorf("Check(%q) = %+v, want in=%v rule=%q", tc.host, c, tc.in, tc.rule)
+		}
+	}
+	if c := sc.Check("8.8.8.8"); !strings.Contains(c.Reason, "0.0.0.0/0") {
+		t.Errorf("reason %q does not name the skipped broad rule", c.Reason)
+	}
+	sc = &Scope{unscoped: []string{"acme"}}
+	if c := sc.Check("anything.example"); c.InScope {
+		t.Error("a company without host scope allowed everything, want fail closed")
+	}
+	if c := (&Scope{missing: 7}).Check("anything.example"); c.InScope || !strings.Contains(c.Reason, "engagement 7 does not exist") {
+		t.Errorf("deleted engagement = %+v, want fail closed", c)
+	}
+}
+
+// Rules keep the form they were written in; clients send punycode.
+func TestScopeCheckIDN(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ rule, host string }{
+		{"bücher.example", "xn--bcher-kva.example"},
+		{"bücher.example", "www.Bücher.example."},
+		{"xn--bcher-kva.example", "bücher.example"},
+		{"*.bücher.example", "shop.xn--bcher-kva.example"},
+	} {
+		sc := &Scope{rules: []scopeCheckRule{*parseScopeCheckRule("subdomain", tc.rule, "")}}
+		if c := sc.Check(tc.host); !c.InScope || c.Rule != tc.rule {
+			t.Errorf("rule %q, host %q = %+v, want in scope", tc.rule, tc.host, c)
+		}
+		if res := matchScopeHost(t, tc.rule, tc.host); !res {
+			t.Errorf("CheckScope path: rule %q did not match %q", tc.rule, tc.host)
+		}
+	}
+	sc := &Scope{rules: []scopeCheckRule{*parseScopeCheckRule("root_domain", "bücher.example", "")}}
+	if c := sc.Check("xn--bchen-kva.example"); c.InScope {
+		t.Error("another punycode name matched")
+	}
+}
+
+func matchScopeHost(t *testing.T, rule, target string) bool {
+	t.Helper()
+	_, ok := matchScopeRules(extractScopeTarget("https://"+target+"/"), []scopeCheckRule{*parseScopeCheckRule("subdomain", rule, "")})
+	return ok
+}
+
+func TestScopeOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sc   Scope
+		want bool
+	}{
+		{"empty", Scope{}, true},
+		{"rule", Scope{rules: []scopeCheckRule{*parseScopeCheckRule("root_domain", "example.com", "")}}, false},
+		{"company without host scope", Scope{unscoped: []string{"Acme"}}, false},
+		{"missing task", Scope{missing: 7}, false},
+	} {
+		if got := tc.sc.Open(); got != tc.want {
+			t.Errorf("%s: Open() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
