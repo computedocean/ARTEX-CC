@@ -1,8 +1,10 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/netip"
 	"os"
 	"os/user"
@@ -21,8 +23,8 @@ import (
 // Workspace is where a Bash command runs: relative paths resolve against
 // Cwd, and the gate reads scripts only below Root. The zero value resolves
 // against the server's own directory and reads no scripts. With Drop, the
-// gate opens files only as the conversation's executor, UID and GID, and
-// opens none when it has no executor ids.
+// gate opens, stats and lists files only as the conversation's executor, UID
+// and GID, and does none of these when it has no executor ids.
 type Workspace struct {
 	Root     string
 	Cwd      string
@@ -1581,20 +1583,46 @@ func (s *hostScan) defaultConfigs() {
 		if h == "" {
 			continue
 		}
-		if p := filepath.Join(h, ".ssh", "config"); exists(p) {
+		if p := filepath.Join(h, ".ssh", "config"); exists(p, s.ws) {
 			s.config(p, 0)
 		}
 	}
-	if exists(sshSystemConfig) {
+	if exists(sshSystemConfig, s.ws) {
 		s.system = true
 		s.config(sshSystemConfig, 0)
 		s.system = false
 	}
 }
 
-func exists(p string) bool {
-	_, err := os.Lstat(p)
-	return err == nil
+// exists reports whether p exists as the command sees it. With ws.Drop, a
+// path the executor cannot reach counts as missing, since its tool could not
+// read it either, and any other failure as present, so the read that follows
+// fails closed.
+func exists(p string, ws Workspace) bool {
+	_, err := statAs(ws, p, os.Lstat)
+	if !ws.Drop {
+		return err == nil
+	}
+	return err == nil || !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) && !errors.Is(err, fs.ErrPermission) && !errors.Is(err, syscall.ENAMETOOLONG)
+}
+
+// asCommand runs fn as the command's user: the executor with ws.Drop, else
+// the server's own.
+func asCommand(ws Workspace, fn func() error) error {
+	if ws.Drop {
+		return asExecutor(ws.UID, ws.GID, fn)
+	}
+	return fn()
+}
+
+// statAs is stat of path, run as the command's user.
+func statAs(ws Workspace, path string, stat func(string) (fs.FileInfo, error)) (fs.FileInfo, error) {
+	var fi fs.FileInfo
+	err := asCommand(ws, func() (err error) {
+		fi, err = stat(path)
+		return err
+	})
+	return fi, err
 }
 
 // canonicalHosts calls add for the names ssh canonicalizes a destination
@@ -1748,7 +1776,12 @@ func (s *hostScan) include(pattern string, depth int) {
 		s.limited = true
 		return
 	}
-	matches, err := filepath.Glob(pattern)
+	// As the executor, so the read cap never counts files it cannot list.
+	var matches []string
+	err := asCommand(s.ws, func() (err error) {
+		matches, err = filepath.Glob(pattern)
+		return err
+	})
 	if err != nil {
 		return
 	}
@@ -1858,11 +1891,12 @@ func hostWord(w string, add func(string)) {
 
 // readGateFile reads a regular file of at most maxConfigFileSize for the
 // gate, which runs as the server's user: never a device, FIFO or symlink,
-// with ws.Drop only one the executor could open itself, by a path free of
-// symlinks, since a /proc/self link would let the server's thread past a
-// directory the executor cannot search, and with confine, only a file below
-// ws.Root, both checked again on the opened file so a path swapped after
-// the check is not read.
+// with ws.Drop only one the executor could open itself, its path resolved,
+// checked and opened as the executor so a component it cannot search fails
+// as it would for the tool, and free of symlinks, since a /proc/self link
+// would let the server's thread past a directory the executor cannot
+// search, and with confine, only a file below ws.Root, both checked again on
+// the opened file so a path swapped after the check is not read.
 func readGateFile(path string, ws Workspace, confine bool) ([]byte, bool) {
 	root := ""
 	if confine {
@@ -1874,23 +1908,29 @@ func readGateFile(path string, ws Workspace, confine bool) ([]byte, bool) {
 	if ws.Drop && (ws.UID <= 0 || ws.GID <= 0) {
 		return nil, false
 	}
-	if root != "" || ws.Drop {
-		real, err := filepath.EvalSymlinks(path)
-		if err != nil || root != "" && !within(real, root) {
-			return nil, false
-		}
-		path = real
-	}
-	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxConfigFileSize {
-		return nil, false
-	}
+	var fi os.FileInfo
 	var f *os.File
-	if ws.Drop {
-		f, err = openAsExecutor(path, ws.UID, ws.GID)
-	} else {
+	err := asCommand(ws, func() error {
+		if root != "" || ws.Drop {
+			real, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return err
+			}
+			if root != "" && !within(real, root) {
+				return errors.New("outside the workspace")
+			}
+			path = real
+		}
+		var err error
+		if fi, err = os.Lstat(path); err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() || fi.Size() > maxConfigFileSize {
+			return errors.New("not a config file")
+		}
 		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // checked above, and again on the open file
-	}
+		return err
+	})
 	if err != nil {
 		return nil, false
 	}
@@ -2062,8 +2102,8 @@ func (c *shellCommand) executedScripts() []gateScript {
 
 // scriptPaths is the file script names, below Cwd when relative, and when
 // its last path element is a glob pattern, the files the pattern matches
-// in a directory below Root. A pattern before the last element sets
-// hostsLimited.
+// in a directory below Root, listed as the command's user. A pattern before
+// the last element sets hostsLimited.
 func (c *shellCommand) scriptPaths(script string) []string {
 	p := c.ws.path(script)
 	if !strings.ContainsAny(p, "*?[") {
@@ -2073,11 +2113,20 @@ func (c *shellCommand) scriptPaths(script string) []string {
 		c.hostsLimited = true
 		return nil
 	}
-	dir, err := filepath.EvalSymlinks(filepath.Dir(p))
-	if err != nil || !within(dir, c.ws.Root) {
+	var matches []string
+	ok := false
+	_ = asCommand(c.ws, func() error {
+		dir, err := filepath.EvalSymlinks(filepath.Dir(p))
+		if err != nil || !within(dir, c.ws.Root) {
+			return err
+		}
+		ok = true
+		matches, _ = filepath.Glob(filepath.Join(dir, filepath.Base(p)))
+		return nil
+	})
+	if !ok {
 		return []string{p}
 	}
-	matches, _ := filepath.Glob(filepath.Join(dir, filepath.Base(p)))
 	return append(matches, p)
 }
 
