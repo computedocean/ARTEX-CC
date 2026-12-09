@@ -488,6 +488,20 @@ Claude calls record_coverage({
 recorded
 ```
 
+Content discovery is held to a higher bar, since a 404 on a few guessed paths
+says little about what else a host serves. `record_coverage` refuses
+`no_issue_found` or `ruled_out` for a discovery risk area (`content_discovery`,
+`route_discovery`, `endpoint_discovery` and the like) unless
+`discovery_checklist` shows all five checks: a wordlist run of at least 50
+entries (`wordlist`, `entries_tested`), `nested_paths` below the routes found,
+`parameters_tested`, `methods_tested` (the HTTP method matrix) and
+`static_reviewed` (docs and JavaScript read for routes). Until then Claude
+records `needs_follow_up`, or `not_applicable` with a reason when the rules of
+engagement do not permit discovery. The checklist is checked, not stored, so
+`no_issue_found` still needs its own `evidence`. ffuf wordlists for these runs
+are in `/opt/wordlists` in the Docker image and in
+`/usr/share/artex-cc/wordlists` from the .deb.
+
 ---
 
 ## Phase 3: Vulnerability testing
