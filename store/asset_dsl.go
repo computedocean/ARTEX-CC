@@ -145,6 +145,11 @@ var fieldToColumn = map[string]string{
 	"task_id":      "task_id",
 	"company_id":   "company_id",
 	"type":         "type",
+	"app_name":     "app_name",
+	"method":       "method",
+	"service_type": "service_type",
+	"icp":          "COALESCE(extra->>'icp', icp)",
+	"record_type":  "COALESCE(extra->>'record_type', record_type)",
 }
 
 var numericFields = map[string]bool{
@@ -267,6 +272,9 @@ func (p *dslParser) parseComparison(field, op string) (string, error) {
 
 	if fieldLower == "url" && (op == "==" || op == "!=") {
 		value = NormalizeAssetURL(value)
+	}
+	if fieldLower == "method" && (op == "==" || op == "!=") {
+		value = strings.ToUpper(value) // stored in upper case
 	}
 
 	if fieldLower == "technology" {

@@ -1,7 +1,11 @@
 package store
 
 import (
+	"context"
+	"fmt"
 	"testing"
+
+	"github.com/SREsAreHumanToo/ARTEX-CC/tools"
 )
 
 func TestTokenize(t *testing.T) {
@@ -511,5 +515,76 @@ func TestBuildDSLWhereURLExactNormalized(t *testing.T) {
 	}
 	if len(args) != 1 || args[0] != "https://example.com/Admin" {
 		t.Errorf("args = %v, want [https://example.com/Admin]", args)
+	}
+}
+
+func TestBuildDSLWhereListedFields(t *testing.T) {
+	t.Parallel()
+	for dsl, want := range map[string]string{
+		"app_name=shop":      "app_name ILIKE $1",
+		"method==GET":        "method = $1",
+		"service_type!=http": "(service_type IS NULL OR service_type != $1)",
+		"icp=12345":          "COALESCE(extra->>'icp', icp) ILIKE $1",
+		"record_type==CNAME": "COALESCE(extra->>'record_type', record_type) = $1",
+	} {
+		sql, args, err := buildDSLWhere(dsl)
+		if err != nil {
+			t.Errorf("%s: %v", dsl, err)
+			continue
+		}
+		if sql != want || len(args) != 1 {
+			t.Errorf("%s: sql = %q (args %d), want %q", dsl, sql, len(args), want)
+		}
+	}
+}
+
+// Endpoint methods are stored in upper case, so an exact match has to follow.
+func TestBuildDSLWhereMethodExactMatchIgnoresCase(t *testing.T) {
+	t.Parallel()
+	for _, dsl := range []string{"method==get", "method!=get"} {
+		_, args, err := buildDSLWhere(dsl)
+		if err != nil {
+			t.Fatalf("%s: %v", dsl, err)
+		}
+		if len(args) != 1 || args[0] != "GET" {
+			t.Errorf("%s: args = %v, want [GET]", dsl, args)
+		}
+	}
+}
+
+func TestListAssetsFiltersOnListedFields(t *testing.T) {
+	t.Parallel()
+	s := testDB(t)
+	ctx := context.Background()
+	taskID, _ := testEngagement(t, s, "dsl-fields")
+
+	ids := map[string]int64{}
+	for name, in := range map[string]tools.AssetInput{
+		"endpoint":  {Type: AssetEndpoint, URL: fmt.Sprintf("http://dsl-fields-%d.invalid/a", taskID), Method: "get"},
+		"app":       {Type: AssetApp, AppName: fmt.Sprintf("dsl-fields-app-%d", taskID), ICP: "ICP-dsl-12345"},
+		"subdomain": {Type: AssetSubdomain, Domain: fmt.Sprintf("www.dsl-fields-%d.invalid", taskID), RecordType: "CNAME"},
+	} {
+		id, err := s.InsertAsset(ctx, taskID, in)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		ids[name] = id
+	}
+
+	for dsl, want := range map[string]string{
+		`method=GET`:                "endpoint",
+		`method==get`:               "endpoint",
+		`app_name="dsl-fields-app"`: "app",
+		`icp=dsl-12345`:             "app",
+		`record_type==CNAME`:        "subdomain",
+	} {
+		got, total, err := s.ListAssets(ctx, tools.AssetFilter{DSL: dsl, TaskID: taskID})
+		if err != nil {
+			t.Errorf("%s: %v", dsl, err)
+			continue
+		}
+		if total != 1 || len(got) != 1 || got[0].ID != ids[want] {
+			t.Errorf("%s: got %d assets (total %d), want the %s", dsl, len(got), total, want)
+		}
 	}
 }
