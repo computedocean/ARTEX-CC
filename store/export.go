@@ -234,10 +234,15 @@ func (s *Store) exportConstraints(ctx context.Context, explorationID int64) ([]m
 	return out, rows.Err()
 }
 
+// engagementCompanies selects the companies task $1 names itself. An asset's
+// company can be another engagement's client, since assets are shared.
+const engagementCompanies = `SELECT company_id FROM task_scope WHERE task_id = $1 UNION SELECT company_id FROM tasks WHERE id = $1`
+
 func (s *Store) exportAssets(ctx context.Context, taskID int64) ([]map[string]any, error) {
 	rows, err := s.QueryContext(ctx,
 		`SELECT id, type, domain, root_domain, ip, port, url, service_type, service_name,
-			bundle_id, app_name, method, technologies, extra, company_id, company_source
+			bundle_id, app_name, method, technologies, extra,
+			CASE WHEN company_id IN (`+engagementCompanies+`) THEN company_id END, company_source
 		 FROM assets WHERE $1 = ANY(task_ids)
 		 ORDER BY id`, taskID)
 	if err != nil {
@@ -490,11 +495,7 @@ func (s *Store) exportScope(ctx context.Context, taskID int64) ([]map[string]any
 
 func (s *Store) exportCompanies(ctx context.Context, taskID int64) ([]map[string]any, error) {
 	rows, err := s.QueryContext(ctx,
-		`SELECT id, name, COALESCE(logo, '') FROM companies WHERE id IN (
-			SELECT company_id FROM task_scope WHERE task_id = $1
-			UNION SELECT company_id FROM assets WHERE $1 = ANY(task_ids)
-			UNION SELECT company_id FROM tasks WHERE id = $1
-		 ) ORDER BY id`, taskID)
+		`SELECT id, name, COALESCE(logo, '') FROM companies WHERE id IN (`+engagementCompanies+`) ORDER BY id`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -736,7 +737,7 @@ func (s *Store) ImportEngagementData(ctx context.Context, data *tools.Engagement
 	for _, a := range data.Assets {
 		oldID := exportMapInt64(a, "id")
 		input := exportMapToAssetInput(a)
-		id, err := insertAssetReturningID(tx, taskID, input)
+		id, err := insertAssetReturningID(tx, taskID, input, true)
 		if err != nil {
 			return 0, 0, fmt.Errorf("import asset (old id %d): %w", oldID, err)
 		}
@@ -745,7 +746,7 @@ func (s *Store) ImportEngagementData(ctx context.Context, data *tools.Engagement
 		}
 		if companyID := companyIDMap[exportMapInt64(a, "company_id")]; companyID > 0 {
 			if _, err := tx.ExecContext(ctx,
-				`UPDATE assets SET company_id = $1, company_source = COALESCE(NULLIF($2, ''), 'explicit')
+				`UPDATE assets SET company_id = $1, company_source = COALESCE(NULLIF($2, ''), 'explicit'), extra = extra - 'unverified_company_id'
 				 WHERE id = $3 AND company_id IS NULL`,
 				companyID, exportMapString(a, "company_source"), id,
 			); err != nil {
@@ -1079,7 +1080,12 @@ func exportMapToAssetInput(m map[string]any) AssetInput {
 		input.Technologies = exportToStringSlice(techs)
 	}
 
-	if extra, ok := m["extra"]; ok {
+	if extra, ok := m["extra"].(map[string]any); ok {
+		extra = maps.Clone(extra)
+		input.RecordType = exportMapString(extra, "record_type")
+		// Ids of another database.
+		delete(extra, "company_id")
+		delete(extra, "unverified_company_id")
 		if raw, err := json.Marshal(extra); err == nil {
 			input.Extra = raw
 		}
