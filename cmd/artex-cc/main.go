@@ -69,6 +69,8 @@ func main() {
 		cmdWrapup(os.Args[2:])
 	case "claude-account":
 		cmdClaudeAccount(os.Args[2:])
+	case "credentials":
+		cmdCredentials(os.Args[2:])
 	case "claude-login-server":
 		cmdClaudeLoginServer(os.Args[2:])
 	case "completion":
@@ -98,6 +100,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  web-info    Show the web UI URL and how to log in")
 	fmt.Fprintln(os.Stderr, "  wrapup      Send a usage-limit wrap-up signal (for a statusline)")
 	fmt.Fprintln(os.Stderr, "  claude-account  Add, list, check or remove the Claude accounts web UI conversations run as")
+	fmt.Fprintln(os.Stderr, "  credentials  Re-encrypt stored passwords and API keys with a new ARTEX_CREDENTIAL_KEY")
 	fmt.Fprintln(os.Stderr, "  claude-login-server  Run web UI Claude sign-ins for a serve in another container (the claude-login service)")
 	fmt.Fprintln(os.Stderr, "  completion  Generate shell completion script")
 	fmt.Fprintln(os.Stderr, "  version     Print version")
@@ -635,16 +638,13 @@ func cmdServe(args []string) {
 		os.Exit(1)
 	}
 
-	var credentialKey []byte
-	if keyHex := os.Getenv("ARTEX_CREDENTIAL_KEY"); keyHex != "" {
-		key, err := store.ParseCredentialKey(keyHex)
-		if err != nil {
-			slog.Error("invalid credential key", "err", err)
-			os.Exit(1)
-		}
-		s.SetCredentialKey(key)
-		credentialKey = key
-	} else {
+	credentialKeys, err := store.LoadCredentialKeys(os.Getenv)
+	if err != nil {
+		slog.Error("invalid credential key", "err", err)
+		os.Exit(1)
+	}
+	s.SetCredentialKeys(credentialKeys)
+	if credentialKeys.Current == nil {
 		slog.Warn("ARTEX_CREDENTIAL_KEY is not set; credentials will be stored in plaintext")
 	}
 
@@ -962,7 +962,7 @@ func cmdServe(args []string) {
 			}
 			runner.SetProxy(api.RunnerProxy{Env: execCfg.Env, TaggedURL: t.TaggedProxyAddr, Agent: agentProxy, Listeners: execCfg.Proxies})
 		}
-		accounts := api.NewClaudeAccounts(*dataDir, credentialKey)
+		accounts := api.NewClaudeAccounts(*dataDir, credentialKeys)
 		loginOpt, stop, err := claudeLoginOption(*dataDir, *claudeBin, accounts, os.Getenv)
 		if err != nil {
 			slog.Error("setting up web UI sign-in failed", "err", err)
