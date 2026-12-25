@@ -341,7 +341,8 @@ def scrub(data):
 def write_approval(rule, approval_id, at):
     approval = {"id": approval_id, "conversation_id": conversation_id("Wrap-up: restore target changes"), "tool_name": "Bash",
                 "tool_input": CLEANUP, "rule_id": rule["id"], "risk": CLEANUP_RISK, "status": "pending",
-                "decided_by": "", "decided_at": "", "created_at": at.isoformat().replace("+00:00", "Z")}
+                "decided_by": "", "decided_at": "", "created_at": at.isoformat().replace("+00:00", "Z"),
+                "expires_at": (at + timedelta(hours=1)).isoformat().replace("+00:00", "Z")}
     subprocess.run(["docker", "exec", "-i", CONTAINER, "sh", "-c", "cat > /app/data/approvals.json"], input=json.dumps([approval]).encode(), check=True)
 
 
@@ -355,6 +356,11 @@ def main():
     data = capture()
     captured = datetime.now(timezone.utc)
     data["routes"]["/api/auth/status"] = {"auth_required": False, "initialized": True}
+    # Not captured: it would name the login of whoever runs this.
+    data["routes"]["/api/claude/accounts/host"] = {
+        "state": "signed_in", "auth_method": "claude.ai", "api_provider": "firstParty", "subscription_type": "max",
+        "checked_at": captured.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+    }
     # The server lists a pending approval with no tool call waiting on it as
     # expired; in the demo the scripted conversation is the one waiting.
     for a in data["routes"]["/api/approvals"]:

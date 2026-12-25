@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { GitBranch, Search, Server, ShieldAlert } from 'lucide-react'
+import { GitBranch, LogIn, Search, Server, ShieldAlert } from 'lucide-react'
 import { useSearch, type SearchResult } from '../hooks/useSearch'
 import { navGroups } from '../lib/nav'
+import { signInPath } from '../lib/api/accounts'
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from './ui/command'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from './ui/dialog'
 
 const TYPE_ICONS = {
   finding: ShieldAlert,
@@ -48,32 +50,30 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     }
   }, [open])
 
-  const handleDialogKeyDown = useCallback((e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      e.stopPropagation()
-      onClose()
-    }
-  }, [onClose])
-
-  if (!open) return null
-
   function go(path: string) {
     navigate(path)
     onClose()
   }
 
   const q = query.toLowerCase()
+  const signIn = ' sign in to claude accounts login'.includes(` ${q.trim()}`) && (
+    <CommandGroup heading="Claude">
+      <CommandItem value="claude-sign-in" onSelect={() => go(signInPath())}>
+        <LogIn />
+        <span>Sign in to Claude</span>
+      </CommandItem>
+    </CommandGroup>
+  )
 
   return (
-    <div
-      role="dialog"
-      aria-label="Command palette"
-      className="fixed inset-0 z-50 flex items-start justify-center pt-[20vh] bg-black/50 backdrop-blur-sm"
-      onKeyDownCapture={handleDialogKeyDown}
-      onClick={e => { if (e.target === e.currentTarget) onClose() }}
-    >
-      <div className="mx-4 w-full max-w-lg overflow-hidden rounded-xl border border-border bg-popover shadow-2xl">
+    <Dialog open={open} onOpenChange={v => { if (!v) onClose() }}>
+      <DialogContent
+        showCloseButton={false}
+        onEscapeKeyDown={e => e.stopPropagation()}
+        className="top-[12vh] block translate-y-0 overflow-hidden p-0 shadow-2xl sm:max-w-lg"
+      >
+        <DialogTitle className="sr-only">Command palette</DialogTitle>
+        <DialogDescription className="sr-only">Search the engagement or jump to a page</DialogDescription>
         <Command shouldFilter={false} loop>
           <CommandInput
             value={query}
@@ -85,7 +85,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
           <CommandList>
             {searching ? (
               <>
-                {groups.length === 0 && <CommandEmpty>No results found</CommandEmpty>}
+                {groups.length === 0 && !signIn && <CommandEmpty>No results found</CommandEmpty>}
                 {groups.map(group => {
                   const Icon = TYPE_ICONS[group.type]
                   return (
@@ -106,6 +106,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
                     </CommandGroup>
                   )
                 })}
+                {signIn}
                 {groups.length > 0 && (
                   <CommandGroup>
                     <CommandItem value="view-all" onSelect={() => go(`/search?q=${encodeURIComponent(query)}`)}>
@@ -131,7 +132,8 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
                     </CommandGroup>
                   )
                 })}
-                {query.length > 0 && !navGroups.some(g => g.items.some(i => i.label.toLowerCase().includes(q))) && (
+                {signIn}
+                {query.length > 0 && !signIn && !navGroups.some(g => g.items.some(i => i.label.toLowerCase().includes(q))) && (
                   <CommandEmpty>No matching actions</CommandEmpty>
                 )}
               </>
@@ -143,7 +145,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
           <span><kbd className="font-mono">↵</kbd> select</span>
           <span><kbd className="font-mono">esc</kbd> close</span>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   )
 }

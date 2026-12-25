@@ -127,6 +127,53 @@ func TestApprovalWaitHoldsOffTheGraceStop(t *testing.T) {
 	}
 }
 
+func TestApprovalDeadlineIsWhenTheWaitEnds(t *testing.T) {
+	const timeout = time.Second
+	h := newHookHarness(t, WithApprovalTimeout(timeout))
+	rules := []InterceptRule{{ID: "r1", Pattern: "Write", Scope: "tool_name", Action: "ask", Enabled: true}}
+	if err := h.a.files.WriteJSON(interceptRulesPath, rules); err != nil {
+		t.Fatal(err)
+	}
+	id := h.startBusy(t)
+	done := make(chan time.Time, 1)
+	go func() {
+		h.call(t, id, "Write")
+		done <- time.Now()
+	}()
+
+	var ap Approval
+	var seen time.Time
+	waitFor(t, func() bool {
+		rec := httptest.NewRecorder()
+		h.a.handleListApprovals(rec, httptest.NewRequest(http.MethodGet, "/api/approvals?status=pending", nil))
+		seen = time.Now()
+		var list []Approval
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list) != 1 {
+			return false
+		}
+		ap = list[0]
+		return true
+	})
+	ended := <-done
+
+	if got := ap.ExpiresAt.Sub(ap.CreatedAt); got != timeout {
+		t.Errorf("expires_at is %v after created_at, want %v", got, timeout)
+	}
+	if ap.ExpiresInMS == nil {
+		t.Fatal("no expires_in_ms on a waiting approval")
+	}
+	counted := seen.Add(time.Duration(*ap.ExpiresInMS) * time.Millisecond)
+	for name, deadline := range map[string]time.Time{"expires_at": ap.ExpiresAt, "expires_in_ms": counted} {
+		if ended.Before(deadline.Add(-50*time.Millisecond)) || ended.After(deadline.Add(2*time.Second)) {
+			t.Errorf("the wait ended %v after %s", ended.Sub(deadline), name)
+		}
+	}
+	list, _ := h.a.loadApprovals()
+	if len(list) != 1 || list[0].Status != "expired" || list[0].DecidedBy != "timeout" || !list[0].ExpiresAt.Equal(ap.ExpiresAt) || list[0].ExpiresInMS != nil {
+		t.Errorf("saved approval = %+v", list)
+	}
+}
+
 func TestApprovalEndsWhenTheHookGoesAway(t *testing.T) {
 	h := newHookHarness(t)
 	rules := []InterceptRule{{ID: "r1", Pattern: "Write", Scope: "tool_name", Action: "ask", Enabled: true}}
@@ -160,6 +207,72 @@ func TestApprovalEndsWhenTheHookGoesAway(t *testing.T) {
 		if got := list[len(list)-1]; got.Status != c.status || got.DecidedBy != c.by {
 			t.Errorf("stopping=%v: approval = %s by %s, want %s by %s", c.stopping, got.Status, got.DecidedBy, c.status, c.by)
 		}
+	}
+}
+
+func TestApprovalDecidedAsTheWaitEnds(t *testing.T) {
+	for _, c := range []struct {
+		name, end, decision, want, status, by string
+	}{
+		{"approved at the timeout", "timeout", "approved", "allow", "approved", "web-ui"},
+		{"denied at the timeout", "timeout", "denied", "deny", "denied", "web-ui"},
+		{"approved at a stop", "stop", "approved", "deny", "expired", "stopped"},
+		{"denied at a stop", "stop", "denied", "deny", "denied", "web-ui"},
+		{"approved as the hook goes away", "disconnect", "approved", "deny", "unknown", "disconnected"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			timeout := time.Hour
+			if c.end == "timeout" {
+				timeout = time.Second
+			}
+			h := newHookHarness(t, WithApprovalTimeout(timeout))
+			rules := []InterceptRule{{ID: "r1", Pattern: "Write", Scope: "tool_name", Action: "ask", Enabled: true}}
+			if err := h.a.files.WriteJSON(interceptRulesPath, rules); err != nil {
+				t.Fatal(err)
+			}
+			id := h.startBusy(t)
+			h.rc(id).stopping.Store(c.end == "stop")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/runner/pretooluse", strings.NewReader(`{"tool_name":"Write","tool_input":{}}`))
+			req.Header.Set(scopeTokenHdr, h.r.HookToken(id))
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				h.a.RunnerHookHandler().ServeHTTP(rec, req)
+				close(done)
+			}()
+			waitFor(t, func() bool {
+				list, _ := h.a.loadApprovals()
+				return len(list) == 1
+			})
+
+			// Holding the lock keeps the ended wait from closing the approval
+			// until the decision is recorded, as when the two land together.
+			interceptMu.Lock()
+			list, _ := h.a.loadApprovals()
+			if c.end != "timeout" {
+				cancel()
+			}
+			time.Sleep(time.Until(list[0].CreatedAt.Add(1300 * time.Millisecond)))
+			list[0].Status, list[0].DecidedBy = c.decision, "web-ui"
+			err := h.a.files.WriteJSON(approvalsPath, list)
+			h.a.approvals.notify(list[0].ID, c.decision)
+			interceptMu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-done
+
+			var d hookDecision
+			if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil || d.Decision != c.want {
+				t.Errorf("%d %s, want decision %s", rec.Code, rec.Body.String(), c.want)
+			}
+			list, _ = h.a.loadApprovals()
+			if list[0].Status != c.status || list[0].DecidedBy != c.by {
+				t.Errorf("approval = %s by %s, want %s by %s", list[0].Status, list[0].DecidedBy, c.status, c.by)
+			}
+		})
 	}
 }
 

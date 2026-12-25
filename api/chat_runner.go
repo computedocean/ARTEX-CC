@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -750,14 +751,7 @@ func (r *Runner) pump(id string, rc *runningConv, stdout io.Reader) {
 		}
 		r.emit(id, ChatEvent{Kind: ChatKindError, Text: msg, IsError: true})
 	}
-	if _, err := r.store.Update(id, func(c *Conversation) {
-		if c.Health != nil {
-			clearStaleHealth(c.Health, time.Now())
-		}
-	}); err != nil && !errors.Is(err, ErrConversationNotFound) {
-		slog.Error("clearing conversation health", "conversation", id, "err", err)
-	}
-	r.setStatus(id, ChatStatusIdle)
+	r.settle(id)
 
 	r.mu.Lock()
 	if r.processes[id] == rc {
@@ -865,6 +859,11 @@ func (r *Runner) observe(id string, p parsedLine) (rateLimitChanged, stuck bool)
 		if p.refusal != "" {
 			h.Refusal = p.refusal
 		}
+		// Each turn opens with an init. A message sent during a turn gets one of
+		// its own, after the result that set the conversation idle.
+		if p.initModel && c.Status == ChatStatusIdle {
+			c.Status = ChatStatusRunning
+		}
 		res := p.result
 		if res == nil {
 			status = c.Status
@@ -874,9 +873,11 @@ func (r *Runner) observe(id string, p parsedLine) (rateLimitChanged, stuck bool)
 		if res.IsError {
 			h.ErrorResults++
 			h.TerminalReason, h.APIError = res.TerminalReason, res.APIError
+			h.AuthFailed = authFailure(res)
 		} else {
 			h.ErrorResults = 0
 			h.TerminalReason, h.APIError, h.Refusal = "", "", ""
+			h.AuthFailed = false
 			if h.RateLimit != nil && h.RateLimit.Status == "rejected" {
 				h.RateLimit = nil
 			}
@@ -898,6 +899,42 @@ func (r *Runner) observe(id string, p parsedLine) (rateLimitChanged, stuck bool)
 		r.publishStatus(id, status)
 	}
 	return rateLimitChanged, stuck
+}
+
+// authFailure reports whether a failed result is about claude's credential:
+// none found (no_credential), or one Anthropic turned down, as a 401 or a
+// revoked token, which comes as a 403.
+func authFailure(res *ChatEvent) bool {
+	return res.APIError == "no_credential" || res.APIError == "token_revoked" ||
+		res.APIErrorStatus == http.StatusUnauthorized || res.APIErrorType == "authentication_error"
+}
+
+// settle records that conversation id has no process.
+func (r *Runner) settle(id string) {
+	if _, err := r.store.Update(id, func(c *Conversation) {
+		if c.Health != nil {
+			clearStaleHealth(c.Health, time.Now())
+		}
+	}); err != nil && !errors.Is(err, ErrConversationNotFound) {
+		slog.Error("clearing conversation health", "conversation", id, "err", err)
+	}
+	r.setStatus(id, ChatStatusIdle)
+}
+
+// SettleInterrupted settles the conversations a serve that crashed left
+// running. Call it once this serve holds its listen address, so that one
+// started by mistake does not touch those of the serve already there.
+func (r *Runner) SettleInterrupted() {
+	convs, err := r.store.List()
+	if err != nil {
+		slog.Error("listing interrupted conversations", "err", err)
+		return
+	}
+	for _, c := range convs {
+		if c.Status == ChatStatusRunning {
+			r.settle(c.ID)
+		}
+	}
 }
 
 // clearStaleHealth drops signals that describe a process or limit window that

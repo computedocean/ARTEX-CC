@@ -29,6 +29,9 @@ beforeEach(() => {
     unobserve() {}
     disconnect() {}
   })
+  vi.stubGlobal('CSS', { escape: (s: string) => s })
+  Element.prototype.scrollIntoView = vi.fn()
+  Element.prototype.setPointerCapture = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async (input: string) => {
     requests.push(input)
     const url = new URL(input, 'http://localhost')
@@ -60,7 +63,7 @@ function show(path: string) {
 describe('Traffic TCP streams', () => {
   it('switches from exchanges to the list of streams', async () => {
     show('/traffic')
-    expect(await screen.findByText('No traffic captured')).toBeInTheDocument()
+    expect(await screen.findByText('No traffic captured yet')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'TCP streams' }))
     const row = (await screen.findByText('db.example')).closest('tr')!
     for (const text of ['6379', 'chat/1', '6 B', '4.8 MB', 'truncated']) {
@@ -89,28 +92,27 @@ describe('Traffic TCP streams', () => {
 
   it('says when the stream is gone', async () => {
     show('/traffic?selected=tcp-1767268800000-0009')
-    expect(await screen.findByText(/Could not load this stream: 404/)).toBeInTheDocument()
+    expect(await screen.findByText(/Failed to load this stream: 404/)).toBeInTheDocument()
   })
 
   it.each([['HTTP', '/traffic', 'web.example'], ['TCP', '/traffic?view=tcp', 'db.example']])('keeps the height the %s detail panel was dragged to', async (_, path, host) => {
     exchanges = [exchange]
     show(path)
-    const row = (await screen.findByText(host)).closest('tr')!
-    const handle = () => document.querySelector('.cursor-row-resize')
-    if (!handle()) fireEvent.click(row)
-    await waitFor(() => expect(handle()).toBeInTheDocument())
-    const panel = () => handle()!.nextElementSibling
-    expect(panel()).toHaveStyle({ height: '400px' })
-    fireEvent.mouseDown(handle()!, { clientY: 300 })
-    fireEvent.mouseMove(document, { clientY: 420 })
-    fireEvent.mouseUp(document)
+    const row = (await screen.findAllByText(host))[0].closest('tr')!
+    const panel = () => screen.queryByRole('region', { name: /^(Exchange|Stream) details$/ })
+    fireEvent.click(row)
+    await waitFor(() => expect(panel()).toHaveStyle({ height: '360px' }))
+    const handle = screen.getByRole('separator', { name: 'Resize details' })
+    fireEvent.pointerDown(handle, { clientY: 300, pointerId: 1 })
+    fireEvent.pointerMove(handle, { clientY: 380, pointerId: 1 })
+    fireEvent.lostPointerCapture(handle, { pointerId: 1 })
     expect(panel()).toHaveStyle({ height: '280px' })
+    fireEvent.keyDown(handle, { key: 'ArrowUp' })
+    expect(panel()).toHaveStyle({ height: '320px' })
 
-    const dragged = panel()
     fireEvent.keyDown(document, { key: 'Escape' })
-    if (!handle()) fireEvent.click(row)
-    await waitFor(() => expect(handle()).toBeInTheDocument())
-    expect(panel()).not.toBe(dragged)
-    expect(panel()).toHaveStyle({ height: '280px' })
+    expect(panel()).toBeNull()
+    fireEvent.click(row)
+    await waitFor(() => expect(panel()).toHaveStyle({ height: '320px' }))
   })
 })
