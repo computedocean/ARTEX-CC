@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+- A shell command from a chat agent can no longer crash the server (GHSA-v4x5-g6cg-9f24). A host containing a quoted backtick, as in ``curl '`id`'``, sent the scope check on chat shell and `capture_command_output` commands into endless recursion, which ended `serve`. The check now blocks such a command. An empty argument to `set`, as in `set ''`, no longer makes the check panic. Affects 0.14.1 to 0.15.0.
+
 ### Added
 - Agents and operators can see the raw TCP streams the SOCKS5 listener records, and findings can cite them (#668). `traffic_search` with `kind: "tcp"` lists a host's streams by port, tag label and start time, `traffic_get` reads one by byte range, and `traffic_hosts` and `traffic_search` count them in `tcp_streams`. Bytes that are not readable text, and characters that are invisible or change the text direction, come back in hex as `\x{00 1F}`. `bind_finding_traffic` takes a stream's id, and a stream bound as `proof` or `verification` backs a scanner lead; one the target sent nothing in is refused in those roles. `bind_fact_traffic` does not take streams. The web UI's Traffic page has a **TCP streams** view with text and hex, and a finding's detail describes the streams bound to it. See [SOCKS5 listener](https://artex-cc.com/docs/configuration/#socks5-listener).
 
