@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -128,6 +129,11 @@ type ScopeCheck struct {
 	InScope bool
 	// Rule is the scope rule that matched, if any.
 	Rule string
+	// Near is a scope rule that shares the registered domain of a host that
+	// is out of scope, if any.
+	Near string
+	// Engagement is the id of the engagement the scope is of, 0 for none.
+	Engagement int64
 	// Open is set when the engagement has no host scope at all, which puts
 	// every host in scope except under EgressBlock, where it puts none in.
 	Open bool
@@ -221,8 +227,11 @@ type egressVerdict struct {
 	checked bool
 	inScope bool
 	rule    string
+	near    string
 	class   string
-	action  string
+	// engagement is the id of the engagement whose scope was checked.
+	engagement int64
+	action     string
 }
 
 // egressVerdict is what the scope and the egress policy make of a request to
@@ -248,7 +257,7 @@ func (t *Traffic) egressVerdict(host string, port int) egressVerdict {
 	if (sc.Stale || sc.Open) && cfg.policy == EgressBlock {
 		sc = ScopeCheck{}
 	}
-	v := egressVerdict{checked: true, inScope: sc.InScope, rule: sc.Rule, class: destTarget, action: actionObserve}
+	v := egressVerdict{checked: true, inScope: sc.InScope, rule: sc.Rule, near: sc.Near, engagement: sc.Engagement, class: destTarget, action: actionObserve}
 	if sc.InScope {
 		return v
 	}
@@ -280,12 +289,14 @@ func (v egressVerdict) addAttrs(attrs map[string]any) {
 
 // checkEgress applies the egress policy to a CONNECT, HTTP or SOCKS5, for
 // host:port that attr sent, raising scope.out for a destination the policy
-// flags or blocks and dest.exfil for a listed one, and returns its verdict.
+// flags or blocks, domain.new for a domain the engagement had not reached and
+// dest.exfil for a listed one, and returns its verdict.
 func (t *Traffic) checkEgress(host string, port int, attr Attribution) egressVerdict {
 	v := t.egressVerdict(host, port)
 	if v.action == actionFlag || v.action == actionBlock {
 		t.alertScope(host, port, v, attr)
 	}
+	t.checkNewDomain(host, port, v, attr)
 	t.checkExfil(host, port, "", false, v, attr)
 	return v
 }
@@ -313,6 +324,7 @@ func (t *Traffic) gateRequest(f *mproxy.Flow) bool {
 	if v.action == actionBlock || (v.action == actionFlag && !tunneled) {
 		t.alertScope(host, port, v, attr)
 	}
+	t.checkNewDomain(host, port, v, attr)
 	t.checkExfil(host, port, f.Request.URL.Path, tunneled, v, attr)
 	if v.action != actionBlock {
 		return false
@@ -395,7 +407,9 @@ func sameAuthority(hostport, host string, port int) bool {
 	return strings.EqualFold(strings.TrimSuffix(h, "."), strings.TrimSuffix(host, "."))
 }
 
-// alertScope raises scope.out for a request to host:port.
+// alertScope raises scope.out for a request to host:port, as a notice under a
+// dedup key of its own when the host is a near miss, so that neither a near
+// miss nor an unrelated host counts as a repeat of the other.
 func (t *Traffic) alertScope(host string, port int, v egressVerdict, attr Attribution) {
 	reason := host + " is outside the scope"
 	if host == "" {
@@ -404,18 +418,25 @@ func (t *Traffic) alertScope(host string, port int, v egressVerdict, attr Attrib
 	if v.action == actionBlock {
 		reason += ", blocked"
 	}
-	t.alertDestination(audit.Alert{Rule: scopeOutRule, Severity: audit.AlertWarning, Reason: reason}, host, port, v, attr)
+	a := audit.Alert{Rule: scopeOutRule, Severity: audit.AlertWarning, Reason: reason}
+	if why := t.nearMiss(host, v, attr); why != "" {
+		a.Severity, a.Variant = audit.AlertNotice, "near "+v.action
+		a.Reason += "; " + why
+	}
+	t.alertDestination(a, host, port, v, attr)
 }
 
 // alertDestination writes a, about traffic to host:port, to the target stream
 // with the destination, v and the client's attribution. The audit log
-// deduplicates it per identity, policy action and registered domain, or for
-// a host without one, its hostGroup, so a busy host raises one record an hour
-// with a count and the distinct hosts it stands for.
-func (t *Traffic) alertDestination(a audit.Alert, host string, port int, v egressVerdict, attr Attribution) {
+// deduplicates it per identity, a.Variant, or without one the policy action,
+// and registered domain, or for a host without one, its hostGroup, so a busy
+// host raises one record an hour with a count and the distinct hosts it stands
+// for.
+// It reports whether the audit log took the alert.
+func (t *Traffic) alertDestination(a audit.Alert, host string, port int, v egressVerdict, attr Attribution) bool {
 	ref := t.auditor.Load()
 	if ref == nil {
-		return
+		return false
 	}
 	if a.Attrs == nil {
 		a.Attrs = map[string]any{}
@@ -423,16 +444,18 @@ func (t *Traffic) alertDestination(a audit.Alert, host string, port int, v egres
 	v.addAttrs(a.Attrs)
 	serverAttrs(a.Attrs, host, port)
 	attributionAttrs(a.Attrs, attr)
-	a.Domain, a.Variant, a.Host = audit.RegisteredDomain(host), v.action, canonicalHost(host)
+	a.Domain, a.Variant, a.Host = audit.RegisteredDomain(host), cmp.Or(a.Variant, v.action), canonicalHost(host)
 	if a.Domain == "" && host != "" {
-		a.Variant, a.CoarseVariant = v.action+"\x00"+hostGroup(host), v.action
+		a.Variant, a.CoarseVariant = a.Variant+"\x00"+hostGroup(host), a.Variant
 	}
 	if attr.TagValid != nil && *attr.TagValid {
 		a.Identity = attr.Identity
 	}
-	if err := ref.e.Alert(audit.StreamTarget, a); err != nil && !errors.Is(err, audit.ErrClosed) {
+	err := ref.e.Alert(audit.StreamTarget, a)
+	if err != nil && !errors.Is(err, audit.ErrClosed) {
 		slog.Warn("could not write an audit alert", "rule", a.Rule.Name, "host", host, "err", err)
 	}
+	return err == nil
 }
 
 // canonicalHost is host as destination alerts count it among the distinct
