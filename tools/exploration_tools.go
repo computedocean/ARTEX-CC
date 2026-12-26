@@ -536,7 +536,8 @@ func makeSetGoals(store Store, explorationID int64) Tool {
 			"vulnclass is optional: the corresponding vulnerability class.\n" +
 			"Goals are set once per engagement. If the engagement already has goals (another agent may have set them), nothing is added and " +
 			"existing_goals lists them: work toward those. Pass append: true only to add goals to an engagement that already has some. " +
-			"A goal whose text matches an existing goal (ignoring case and whitespace) is always skipped.",
+			"A goal whose text matches an existing goal (ignoring case and whitespace) is always skipped. " +
+			"Adding a goal to an engagement goal_met marked achieved sets it back to open.",
 		Schema: obj(map[string]any{
 			"goals":     arr(map[string]any{"type": "object"}, "[Prefer this] array of goals to add"),
 			"text":      str("[single] one independently verifiable final goal"),
@@ -734,6 +735,9 @@ func makeProveGoal(store Store, explorationID int64) Tool {
 			if err := store.ProveGoal(ctx, explorationID, goal, ev); err != nil {
 				if errors.Is(err, ErrDeadEvidence) {
 					return errResult(fmt.Sprintf("prove_goal refused: node %d is dismissed or merged; prove the goal with a live finding or fact", ev)), nil
+				}
+				if errors.Is(err, ErrUnbackedLead) {
+					return errResult(fmt.Sprintf("prove_goal refused: node %d is a scanner lead and nothing bound to it is proof or verification now; bind what demonstrates the issue, then prove the goal", ev)), nil
 				}
 				return errResult("prove_goal failed: " + err.Error()), nil
 			}

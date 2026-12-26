@@ -1967,7 +1967,7 @@
   },
   {
    "name": "set_goals",
-   "description": "Set the exploration goals of this task. A goal = a final deliverable/verifiable result, not an attack step.\nBatch preferred: put multiple goals in the goals array. For a single goal, pass the top-level text.\nvulnclass is optional: the corresponding vulnerability class.\nGoals are set once per engagement. If the engagement already has goals (another agent may have set them), nothing is added and existing_goals lists them: work toward those. Pass append: true only to add goals to an engagement that already has some. A goal whose text matches an existing goal (ignoring case and whitespace) is always skipped.",
+   "description": "Set the exploration goals of this task. A goal = a final deliverable/verifiable result, not an attack step.\nBatch preferred: put multiple goals in the goals array. For a single goal, pass the top-level text.\nvulnclass is optional: the corresponding vulnerability class.\nGoals are set once per engagement. If the engagement already has goals (another agent may have set them), nothing is added and existing_goals lists them: work toward those. Pass append: true only to add goals to an engagement that already has some. A goal whose text matches an existing goal (ignoring case and whitespace) is always skipped. Adding a goal to an engagement goal_met marked achieved sets it back to open.",
    "read_only": false,
    "category": "engagement",
    "schema": {
@@ -2137,7 +2137,7 @@
   },
   {
    "name": "merge_findings",
-   "description": "Merge two or more findings into a single primary finding. Evidence, bound traffic, bound captures and assets from secondary findings are folded into the primary: traffic bindings are copied and capture bindings move, since one capture backs one finding. A merge into a scanner lead is refused if any secondary holds a capture that started before the lead was imported; use that finding as primary_id instead. Secondary findings are marked as duplicates with a pointer to the primary. If primary_id was already merged, the merge goes to the live finding it now points to: the result's id is that finding and requested_primary_id is the one you passed. Secondaries that are already merged or dismissed are left alone and listed in skipped with a reason.",
+   "description": "Merge two or more findings into a single primary finding. Evidence, bound traffic, bound captures and assets from secondary findings are folded into the primary: traffic bindings are copied and capture bindings move, since one capture backs one finding. A merge into a scanner lead is refused if any secondary holds a capture that started before the lead was imported; use that finding as primary_id instead. So is one that would leave a met goal resting on a scanner lead with nothing bound as proof or verification. Secondary findings are marked as duplicates with a pointer to the primary. If primary_id was already merged, the merge goes to the live finding it now points to: the result's id is that finding and requested_primary_id is the one you passed. Secondaries that are already merged or dismissed are left alone and listed in skipped with a reason.",
    "read_only": false,
    "category": "findings",
    "schema": {
@@ -2395,7 +2395,7 @@
   },
   {
    "name": "goal_met",
-   "description": "Mark the entire engagement as complete. Call this when all goals have been proved and the engagement is finished. Sets the engagement status to achieved. Provide an optional summary of what was accomplished. Restore every recorded target change first; unrestored changes block sign-off.",
+   "description": "Mark the entire engagement as complete. Call this when all goals have been proved and the engagement is finished. Sets the engagement status to achieved, also with goals still open, since stopping early can be intended; the result names them. Provide an optional summary of what was accomplished. Restore every recorded target change first; unrestored changes block sign-off.",
    "read_only": false,
    "category": "engagement",
    "schema": {
@@ -3437,7 +3437,7 @@
   },
   {
    "name": "bind_finding_traffic",
-   "description": "Link a traffic exchange (snapshot) or a raw TCP stream to a finding as evidence. Use traffic_search to find the snapshot_id, read it with traffic_get, then bind it here with a role describing how it supports the finding: proof for the exchange that demonstrates the issue, verification for a repeat of it, baseline for the normal behavior it differs from, supporting for context. An id that was never recorded is refused, and so is a stream the target sent nothing in as proof or verification, but whether the traffic shows the issue is for you to check.",
+   "description": "Link a traffic exchange (snapshot) or a raw TCP stream to a finding as evidence. Use traffic_search to find the snapshot_id, read it with traffic_get, then bind it here with a role describing how it supports the finding: proof for the exchange that demonstrates the issue, verification for a repeat of it, baseline for the normal behavior it differs from, supporting for context. An id that was never recorded is refused, and so is a stream the target sent nothing in as proof or verification, but whether the traffic shows the issue is for you to check. Binding the same id again replaces its role and note. That is refused when it would take away the last proof or verification of a scanner lead that alone proves a met goal: bind other proof first, or dismiss_finding a false positive.",
    "read_only": false,
    "category": "traffic",
    "schema": {
