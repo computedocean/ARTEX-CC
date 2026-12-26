@@ -119,6 +119,63 @@ func TestFixturesCoverSchema(t *testing.T) {
 	}
 }
 
+// The field mappings page has every schema field in the section of each target
+// schema, in the first column of a table or in its list of fields without a
+// counterpart, or in the list of fields no target covers.
+func TestFieldMappingsCoverSchema(t *testing.T) {
+	raw, err := os.ReadFile(schematest.SchemaPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	page, err := os.ReadFile("../site/src/content/docs/docs/integrations/field-mappings.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "audit schema version `" + audit.SchemaVersion + "`"; !strings.Contains(string(page), want) {
+		t.Errorf("field-mappings.md does not say %q", want)
+	}
+	sections := map[string]string{}
+	for _, s := range strings.Split(string(page), "\n## ")[1:] {
+		title, text, _ := strings.Cut(s, "\n")
+		sections[title] = text
+	}
+	uncovered, ok := sections["No counterpart in any schema"]
+	if !ok {
+		t.Fatal("field-mappings.md has no section for fields without a counterpart")
+	}
+	for _, target := range []string{"Elastic Common Schema (ECS)", "Splunk CIM", "OCSF", "CrowdStrike CPS", "Google SecOps UDM"} {
+		text, ok := sections[target]
+		if !ok {
+			t.Errorf("field-mappings.md has no %s section", target)
+			continue
+		}
+		listed := uncovered
+		for _, sub := range strings.Split(text, "\n### ") {
+			if strings.HasPrefix(sub, "No ") {
+				listed += sub
+				continue
+			}
+			for _, line := range strings.Split(sub, "\n") {
+				if row, ok := strings.CutPrefix(line, "| "); ok {
+					first, _, _ := strings.Cut(row, " | ")
+					listed += first
+				}
+			}
+		}
+		for field := range schema.Properties {
+			if !strings.Contains(listed, "`"+field+"`") {
+				t.Errorf("field-mappings.md: %s does not cover %s", target, field)
+			}
+		}
+	}
+}
+
 func TestSchemaRejectsDrift(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(schematest.FixtureDir(), "artex.alert.audit.tamper.jsonl"))
 	if err != nil {
